@@ -1,55 +1,95 @@
 import os
 import sqlite3
-import csv
-import io
-import json
-from flask import Flask, render_template, request, jsonify, Response
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+from flask import Flask, render_template, request, jsonify
 from flask_cors import CORS
 from config import Config
 from database import init_db, get_db_connection
 
 app = Flask(__name__)
+app.config.from_object(Config)
 
-# Allow requests ONLY from your production Vercel deployment and local dev server
-# CORS(app, origins=[
-#     "https://your-app-name.vercel.app",
-#     "http://localhost:3000"
-# ])
+CENT = Decimal('0.01')
+
+
+def to_money(value):
+    """Round an amount to whole cents, half away from zero."""
+    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def as_decimal(value, field):
+    """Parse a posted number into a Decimal, refusing anything that is not one."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{field} must be a number")
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"{field} must be a number")
+    if not number.is_finite():
+        raise ValueError(f"{field} must be a finite number")
+    if number < 0:
+        raise ValueError(f"{field} cannot be negative")
+    return number
+
+
+def as_rate(value, field):
+    rate = as_decimal(value if value is not None else 0, field)
+    if rate > 100:
+        raise ValueError(f"{field} must be between 0 and 100")
+    return rate
+
+
+def compute_totals(items, tax_rate, discount_rate):
+    """Work out the invoice money from the line items, on the server.
+
+    The browser posts its own subtotal and grandTotal; those are ignored. The
+    rates are the only figures taken from the client and they are applied here.
+
+        subtotal    = sum of qty x price, with the unit price and each line
+                      rounded to 2 places first so the stored rows add up
+        discount    = subtotal x discount_rate / 100
+        tax         = (subtotal - discount) x tax_rate / 100
+        grand_total = subtotal - discount + tax
+    """
+    subtotal = Decimal('0')
+    lines = []
+    for index, item in enumerate(items, start=1):
+        qty = as_decimal(item.get('qty', 1), f"item {index} quantity")
+        price = to_money(as_decimal(item.get('price', 0), f"item {index} price"))
+        subtotal += to_money(qty * price)
+        lines.append((item.get('description'), qty, price))
+
+    subtotal = to_money(subtotal)
+    discount = to_money(subtotal * discount_rate / Decimal('100'))
+    taxable = subtotal - discount
+    tax = to_money(taxable * tax_rate / Decimal('100'))
+    grand_total = to_money(taxable + tax)
+
+    return {
+        'subtotal': subtotal,
+        'discount': discount,
+        'tax': tax,
+        'grand_total': grand_total,
+        'lines': lines,
+    }
 
 
 def validate_invoice_payload(data):
+    """Shape checks only; the numbers are checked in compute_totals."""
     if not data or not isinstance(data, dict):
         return False, "Invalid JSON payload"
 
     if not data.get('invoiceNumber'):
         return False, "Invoice number is required"
 
-    try:
-        # Ensure rates and totals are valid numbers
-        subtotal = float(data.get('subtotal', 0))
-        tax_rate = float(data.get('taxRate', 0))
-        discount_rate = float(data.get('discountRate', 0))
-        grand_total = float(data.get('grandTotal', 0))
-
-        if any(val < 0 for val in [subtotal, tax_rate, discount_rate, grand_total]):
-            return False, "Financial values cannot be negative"
-
-    except (ValueError, TypeError):
-        return False, "Invalid numeric format in payload"
-
-    # Validate items list
     items = data.get('items', [])
     if not isinstance(items, list):
         return False, "Items must be a list"
 
-    for item in items:
-        try:
-            qty = float(item.get('qty', 0))
-            price = float(item.get('price', 0))
-            if qty < 0 or price < 0:
-                return False, "Item quantity and price must be non-negative"
-        except (ValueError, TypeError):
-            return False, "Invalid item quantity or price"
+    for index, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            return False, f"Item {index} must be an object"
 
     return True, None
 
@@ -76,6 +116,19 @@ def save_invoice():
     inv_id = data.get('invoiceNumber')
     is_update = data.get('isUpdate', False)
 
+    # 2. Recompute the money from the line items instead of trusting the browser
+    try:
+        tax_rate = as_rate(data.get('taxRate', 0), "Tax rate")
+        discount_rate = as_rate(data.get('discountRate', 0), "Discount rate")
+        totals = compute_totals(data.get('items', []), tax_rate, discount_rate)
+    except ValueError as e:
+        return jsonify({"message": str(e)}), 400
+
+    subtotal = float(totals['subtotal'])
+    grand_total = float(totals['grand_total'])
+    stored_tax_rate = float(tax_rate)
+    stored_discount_rate = float(discount_rate)
+
     conn = get_db_connection()
     cursor = conn.cursor()
 
@@ -83,10 +136,10 @@ def save_invoice():
         # Enable foreign key support on SQLite connection
         cursor.execute("PRAGMA foreign_keys = ON;")
 
-        # 2. Clear existing line items for this invoice ID
+        # 3. Clear existing line items for this invoice ID
         cursor.execute("DELETE FROM invoice_items WHERE invoice_id = ?", (inv_id,))
 
-        # 3. Update existing or insert new header record
+        # 4. Update existing or insert new header record
         if is_update:
             cursor.execute('''
                 UPDATE invoices SET
@@ -97,7 +150,7 @@ def save_invoice():
             ''', (
                 data.get('date'), data.get('dueDate'), data.get('billedFrom'), data.get('billedTo'),
                 data.get('paymentTerms'), data.get('paymentMethods'), data.get('bankDetails'), data.get('notes'),
-                data.get('subtotal'), data.get('taxRate'), data.get('taxReason'), data.get('discountRate'), data.get('discountReason'), data.get('grandTotal'),
+                subtotal, stored_tax_rate, data.get('taxReason'), stored_discount_rate, data.get('discountReason'), grand_total,
                 inv_id
             ))
         else:
@@ -110,13 +163,13 @@ def save_invoice():
             ''', (
                 inv_id, data.get('date'), data.get('dueDate'), data.get('billedFrom'), data.get('billedTo'),
                 data.get('paymentTerms'), data.get('paymentMethods'), data.get('bankDetails'), data.get('notes'),
-                data.get('subtotal'), data.get('taxRate'), data.get('taxReason'), data.get('discountRate'), data.get('discountReason'), data.get('grandTotal')
+                subtotal, stored_tax_rate, data.get('taxReason'), stored_discount_rate, data.get('discountReason'), grand_total
             ))
 
-        # 4. Batch re-insert line items
+        # 5. Batch re-insert line items, each line rounded to two places
         items_data = [
-            (inv_id, item.get('description'), item.get('qty', 1), item.get('price', 0.0))
-            for item in data.get('items', [])
+            (inv_id, description, float(qty), float(price))
+            for description, qty, price in totals['lines']
         ]
 
         if items_data:
@@ -126,7 +179,11 @@ def save_invoice():
             ''', items_data)
 
         conn.commit()
-        return jsonify({'message': f'Invoice {inv_id} saved successfully!'}), 200
+        return jsonify({
+            'message': f'Invoice {inv_id} saved successfully!',
+            'subtotal': subtotal,
+            'grand_total': grand_total,
+        }), 200
 
     except sqlite3.Error as e:
         conn.rollback()
@@ -197,4 +254,11 @@ def delete_invoice(inv_id):
 
 if __name__ == '__main__':
     init_db()
-    app.run(host='0.0.0.0', port=5090, debug=True, threaded=True)
+    # Debug mode is opt-in: FLASK_DEBUG=1. The Werkzeug debugger executes code
+    # for anyone who can reach the port, so it must never be the default.
+    app.run(
+        host=os.environ.get('HOST', '0.0.0.0'),
+        port=int(os.environ.get('PORT', '5090')),
+        debug=os.environ.get('FLASK_DEBUG') == '1',
+        threaded=True,
+    )

@@ -1,8 +1,19 @@
 import os
 
+# The secret key signs the session cookie. It used to fall back to a string that
+# is in this repo, which lets anyone who can read the code forge a session, so
+# the app now refuses to start without one.
+_secret_key = os.environ.get('SECRET_KEY')
+if not _secret_key:
+    raise RuntimeError(
+        "SECRET_KEY environment variable is required. "
+        "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
+    )
+
+
 class Config:
     # Flask Settings
-    SECRET_KEY = os.environ.get('SECRET_KEY', 'default-dev-key-change-in-production')
+    SECRET_KEY = _secret_key
     SQLALCHEMY_DATABASE_URI = os.environ.get('DATABASE_URL', 'sqlite:///backy.db')
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 

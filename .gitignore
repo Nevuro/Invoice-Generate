@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+
+# The invoice database is created at runtime; it is not source.
+invoice_database.db
+invoice_database.db-wal
+invoice_database.db-shm
+
+# Local settings
+.env
