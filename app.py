@@ -6,6 +6,7 @@ from flask import Flask, render_template, request, jsonify
 from flask_cors import CORS
 from config import Config
 from database import init_db, get_db_connection
+from money import from_units, to_units
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -124,10 +125,14 @@ def save_invoice():
     except ValueError as e:
         return jsonify({"message": str(e)}), 400
 
-    subtotal = float(totals['subtotal'])
-    grand_total = float(totals['grand_total'])
-    stored_tax_rate = float(tax_rate)
-    stored_discount_rate = float(discount_rate)
+    # The database holds whole numbers: money in piastres, rates in hundredths
+    # of a percent, quantities in hundredths of a unit. Every write converts
+    # here and every read converts back through money.py, so no float is ever
+    # stored.
+    subtotal = to_units(totals['subtotal'])
+    grand_total = to_units(totals['grand_total'])
+    stored_tax_rate = to_units(tax_rate)
+    stored_discount_rate = to_units(discount_rate)
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -168,7 +173,7 @@ def save_invoice():
 
         # 5. Batch re-insert line items, each line rounded to two places
         items_data = [
-            (inv_id, description, float(qty), float(price))
+            (inv_id, description, to_units(qty), to_units(price))
             for description, qty, price in totals['lines']
         ]
 
@@ -181,8 +186,8 @@ def save_invoice():
         conn.commit()
         return jsonify({
             'message': f'Invoice {inv_id} saved successfully!',
-            'subtotal': subtotal,
-            'grand_total': grand_total,
+            'subtotal': float(from_units(subtotal)),
+            'grand_total': float(from_units(grand_total)),
         }), 200
 
     except sqlite3.Error as e:
@@ -217,6 +222,8 @@ def get_invoices():
     conn.close()
 
     invoices = [dict(row) for row in rows]
+    for invoice in invoices:
+        invoice['grand_total'] = float(from_units(invoice['grand_total']))
     return jsonify(invoices)
 
 
@@ -237,7 +244,14 @@ def get_invoice_details(inv_id):
     conn.close()
 
     result = dict(inv)
-    result['items'] = [dict(item) for item in items]
+    for column in ('subtotal', 'tax_rate', 'discount_rate', 'grand_total'):
+        result[column] = float(from_units(result[column]))
+    result['items'] = []
+    for item in items:
+        line = dict(item)
+        line['qty'] = float(from_units(line['qty']))
+        line['price'] = float(from_units(line['price']))
+        result['items'].append(line)
     return jsonify(result)
 
 
